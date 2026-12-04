@@ -1,5 +1,5 @@
 '''
-Copyright (C) 2020-2024  Bryant Moscon - bmoscon@gmail.com
+Copyright (C) 2020-2026  Bryant Moscon - bmoscon@gmail.com
 
 Please see the LICENSE file for the terms and conditions
 associated with this software.
@@ -16,7 +16,7 @@ from order_book import OrderBook
 def populate_orderbook():
     ob = OrderBook()
 
-    data = requests.get("https://api.pro.coinbase.com/products/BTC-USD/book?level=2").json()
+    data = requests.get("https://api.exchange.coinbase.com/products/BTC-USD/book?level=2", timeout=10).json()
     for side, d in data.items():
         if side == 'bids':
             for price, size, _ in d:
@@ -50,7 +50,7 @@ def test_to_dict():
 def test_orderbook_getitem():
     ob = OrderBook()
 
-    data = requests.get("https://api.pro.coinbase.com/products/BTC-USD/book?level=2").json()
+    data = requests.get("https://api.exchange.coinbase.com/products/BTC-USD/book?level=2", timeout=10).json()
     for side, d in data.items():
         if side in {'bids', 'asks'}:
             for price, size, _ in d:
@@ -128,10 +128,23 @@ def test_orderbook_keys():
     assert ob.ask.to_dict() == {1: 4}
 
 
+def test_orderbook_items():
+    ob = OrderBook()
+    ob.bids = {1: 10, 3: 30, 2: 20}
+    ob.asks = {5: 50, 4: 40, 6: 60}
+
+    assert list(ob.bids.items()) == [(3, 30), (2, 20), (1, 10)]
+    assert list(ob.asks.items()) == [(4, 40), (5, 50), (6, 60)]
+    assert list(ob.bids.items()) == ob.bids.to_list()
+
+    for price, size in ob.asks.items():
+        assert ob.asks[price] == size
+
+
 def test_orderbook_setitem():
     ob = OrderBook()
 
-    data = requests.get("https://api.pro.coinbase.com/products/BTC-USD/book?level=2").json()
+    data = requests.get("https://api.exchange.coinbase.com/products/BTC-USD/book?level=2", timeout=10).json()
     ob.bids = {Decimal(price): size for price, size, _ in data['bids']}
     ob.asks = {Decimal(price): size for price, size, _ in data['asks']}
 
@@ -175,7 +188,7 @@ def test_l3_orderbook():
     ob = OrderBook()
     raw_dict = {}
 
-    data = requests.get("https://api.pro.coinbase.com/products/BTC-USD/book?level=3").json()
+    data = requests.get("https://api.exchange.coinbase.com/products/BTC-USD/book?level=3").json()
     for side, d in data.items():
         if side in {'bids', 'asks'}:
             raw_dict[side] = {}
@@ -246,3 +259,104 @@ def test_to_dict_types():
     data = ob.to_dict(from_type=str, to_type=float)
     assert data['bid'] == {1.1: 2, 3.3: 4, 5.5: 6, 7.7: 8}
     assert data['ask'] == {1.1: 2, 3.3: 4, 5.5: 6, 7.7: 8}
+
+
+def test_invalid_checksum_format():
+    with pytest.raises(TypeError):
+        OrderBook(checksum_format='NOT_AN_EXCHANGE')
+
+
+def test_unencodable_key():
+    ob = OrderBook()
+
+    # lone surrogates cannot be encoded to UTF-8
+    with pytest.raises(UnicodeEncodeError):
+        ob['\ud800']
+
+    with pytest.raises(UnicodeEncodeError):
+        ob['\ud800'] = {}
+
+
+def test_to_dict_invalid_kwarg():
+    with pytest.raises(TypeError):
+        OrderBook().to_dict(bogus=1)
+
+
+def test_to_dict_conversion_failure():
+    # failure on the bid side
+    ob = OrderBook()
+    ob.bids = {1: 'x'}
+    ob.asks = {1: 1}
+    with pytest.raises(ValueError):
+        ob.to_dict(to_type=int)
+
+    # failure on the ask side, after the bids converted cleanly
+    ob = OrderBook()
+    ob.bids = {1: 1}
+    ob.asks = {2: 'x'}
+    with pytest.raises(ValueError):
+        ob.to_dict(to_type=int)
+
+
+def test_negative_max_depth():
+    with pytest.raises(ValueError):
+        OrderBook(max_depth=-1)
+
+    ob = OrderBook()
+    with pytest.raises(ValueError):
+        ob.__init__(max_depth=-5)
+
+
+def test_zero_max_depth():
+    ob = OrderBook(max_depth=0)
+    ob.bids = {Decimal(100 + i): Decimal(1) for i in range(5)}
+    assert len(ob.bids) == 5
+    assert len(ob.bids.keys()) == 5
+    assert len(list(ob.bids)) == 5
+
+
+def test_subclass_attributes():
+    class Book(OrderBook):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.extra = 1
+
+    book = Book(max_depth=5)
+    assert book.extra == 1
+    assert book.max_depth == 5
+    book.bids = {1: 1}
+    assert book.bids.keys() == (1,)
+
+    with pytest.raises(AttributeError):
+        OrderBook().extra = 1
+
+
+def test_side_names_any_case():
+    ob = OrderBook()
+    ob['Bid'][1] = 1
+    ob['aSkS'][2] = 2
+    assert ob.bids.keys() == (1,)
+    assert ob.asks.keys() == (2,)
+    assert ob['BIDS'] is ob.bids
+
+    # a NULL does not make a longer string one of the names
+    with pytest.raises(KeyError):
+        ob['bid\x00']
+
+    with pytest.raises(ValueError):
+        ob['bid\x00junk'] = {}
+
+
+def test_strict_depth_applies_to_assignment():
+    ob = OrderBook(max_depth=3, max_depth_strict=True)
+    ob.bids = {p: p for p in range(10)}
+    assert len(ob.bids.__data) == 3
+    assert 0 not in ob.bids
+    assert ob.bids.keys() == (9, 8, 7)
+
+    # and to a re-run of __init__ on a live book
+    ob = OrderBook()
+    ob.asks = {p: p for p in range(10)}
+    ob.__init__(max_depth=2, max_depth_strict=True)
+    assert ob.asks.keys() == (0, 1)
+    assert len(ob.asks.__data) == 2
